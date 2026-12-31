@@ -1,16 +1,60 @@
 #!/bin/bash
 # fan_control_status.sh - проверка: запущен ли Fan Control GUI и его параметры,
-# включая скорость и мощность вентилятора.
+# включая скорость и мощность вентилятора; установка максимальной мощности.
+#
+# Использование:
+#   ./fan_control_status.sh                  - показать состояние
+#   ./fan_control_status.sh --set-max 60     - установить макс. мощность 60%
+#   ./fan_control_status.sh --get-max        - показать макс. мощность числом
 #
 # Единственный источник параметров - GUI (Unix-сокет
 # /tmp/fan_control_status.sock). Если GUI не запущен (или сокет недоступен) -
-# все параметры N/A; Arduino напрямую не опрашивается.
+# все параметры N/A; Arduino напрямую не опрашивается (кроме --set-max /
+# --get-max, которые работают и без запущенного GUI).
 
 GUI_PATTERN='gui_contr[o]l'   # скобки - чтобы паттерн не ловил сам себя
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG="$SCRIPT_DIR/gui_control.json"
 AUTOSTART="$HOME/.config/autostart/fan-control-gui.desktop"
 SOCKET=/tmp/fan_control_status.sock
+
+usage() {
+    cat <<EOF
+Использование: $(basename "$0") [--set-max N | --get-max | --help]
+
+Без аргументов  - показать состояние Fan Control.
+--set-max N    - установить максимальную мощность вентилятора (10-100%).
+--get-max      - вывести текущую максимальную мощность (число).
+--help         - эта справка.
+EOF
+}
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    --set-max)
+        if [ $# -lt 2 ]; then
+            echo "Ошибка: укажите значение 10-100: $0 --set-max 60" >&2
+            exit 2
+        fi
+        exec python3 "$SCRIPT_DIR/gui_control.py" --set-max "$2"
+        ;;
+    --set-max=*)
+        exec python3 "$SCRIPT_DIR/gui_control.py" --set-max "${1#*=}"
+        ;;
+    --get-max)
+        exec python3 "$SCRIPT_DIR/gui_control.py" --get-max
+        ;;
+    '')
+        ;;
+    *)
+        echo "Неизвестный аргумент: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+esac
 
 echo "=== Fan Control - состояние ==="
 

@@ -849,15 +849,19 @@ class FanGUI:
                 break
             try:
                 conn.settimeout(3.0)
+                req = ''
                 try:
-                    conn.recv(64)          # строка запроса ("STATUS")
+                    req = conn.recv(64).decode(errors='ignore').strip()
                 except Exception:
                     pass
-                data = self._collect_status()
-                # GPU опрашиваем только при включённом мониторинге
-                # (nvidia-smi может висеть до 3 сек - не тормозим статус)
-                if data.get('auto_mode'):
-                    data['gpu'] = self._gpu_status()
+                if req.upper().startswith('SETMAX'):
+                    data = self._socket_set_max(req)
+                else:
+                    data = self._collect_status()
+                    # GPU опрашиваем только при включённом мониторинге
+                    # (nvidia-smi может висеть до 3 сек - не тормозим статус)
+                    if data.get('auto_mode'):
+                        data['gpu'] = self._gpu_status()
                 conn.sendall((json.dumps(data, ensure_ascii=False)
                               + '\n').encode())
             except Exception:
@@ -872,6 +876,43 @@ class FanGUI:
             os.unlink(STATUS_SOCKET)
         except Exception:
             pass
+
+    def _socket_set_max(self, req):
+        """Установить максимальную мощность по запросу из консоли:
+        SETMAX <10-100>. Выполняется в потоке сокета статуса."""
+        parts = req.split()
+        if len(parts) != 2:
+            return {'ok': False, 'error': 'Формат: SETMAX <10-100>'}
+        try:
+            m = int(parts[1])
+        except ValueError:
+            return {'ok': False, 'error': 'Нужно целое число 10-100'}
+        if m < 10 or m > 100:
+            return {'ok': False, 'error': 'Допустимо только 10-100%'}
+        if not self.ctrl.connected:
+            return {'ok': False, 'error': 'Нет подключения к Arduino'}
+        try:
+            resp = self.ctrl.send(f'MAX {m}')
+        except Exception as e:
+            return {'ok': False, 'error': f'Ошибка связи: {e}'}
+        if not resp.startswith('OK MAX'):
+            return {'ok': False,
+                    'error': f'Ответ Arduino: {resp or "(нет ответа)"}'}
+        self._last_fan_max = m
+
+        def apply_ui():
+            try:
+                self.max_pct.set(m)
+                self.max_status.config(text=f'Текущее значение: {m}%', fg='green')
+                self.log(f'Максимальная мощность вентилятора (консоль): {m}%')
+            except Exception:
+                pass
+        try:
+            self.root.after(0, apply_ui)
+        except Exception:
+            pass
+        return {'ok': True, 'fan_max': m,
+                'message': f'Максимальная мощность вентилятора: {m}%'}
 
     def _collect_status(self):
         """Собрать параметры в ГЛАВНОМ потоке (tkinter-переменные доступны
@@ -950,7 +991,146 @@ class FanGUI:
             do()
 
 
+def _socket_command(req, timeout=5.0):
+    """Отправить строку в сокет статуса GUI и вернуть JSON-ответ."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(STATUS_SOCKET)
+        s.sendall((req + '\n').encode())
+        buf = b''
+        while b'\n' not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        line = buf.split(b'\n', 1)[0].decode(errors='ignore').strip()
+        if not line:
+            raise RuntimeError('пустой ответ сокета')
+        return json.loads(line)
+    finally:
+        s.close()
+
+
+def _direct_serial_command(command, expect_prefix, timeout=3.0):
+    """Отправить команду в Arduino напрямую (когда GUI не запущен)."""
+    cfg = Path(__file__).resolve().parent / 'gui_control.json'
+    port = None
+    try:
+        if cfg.exists():
+            with open(cfg) as f:
+                port = json.load(f).get('last_port')
+    except Exception:
+        pass
+    ports = [p.device for p in serial.tools.list_ports.comports()]
+    candidates = ([port] if port else []) + [p for p in ports if p != port]
+    if not candidates:
+        raise RuntimeError('порт Arduino не найден')
+    last_err = None
+    for p in candidates:
+        ser = serial.Serial()
+        ser.port = p
+        ser.baudrate = 9600
+        ser.timeout = 0.2
+        ser.dtr = False
+        ser.rts = False
+        try:
+            ser.open()
+        except Exception as e:
+            last_err = e
+            continue
+        try:
+            time.sleep(2)
+            ser.reset_input_buffer()
+            ser.write((command + '\n').encode())
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                raw = ser.readline()
+                if not raw:
+                    continue
+                line = raw.decode(errors='ignore').strip()
+                if line.startswith(expect_prefix):
+                    return p, line
+            last_err = RuntimeError(f'нет ответа на {command} от {p}')
+        except Exception as e:
+            last_err = e
+        finally:
+            try:
+                ser.close()
+            except Exception:
+                pass
+    raise RuntimeError(str(last_err) if last_err else 'Arduino не найдена')
+
+
+def console_set_max(m):
+    if m < 10 or m > 100:
+        print('Ошибка: максимальная мощность должна быть 10-100%',
+              file=sys.stderr)
+        return 1
+    try:
+        data = _socket_command(f'SETMAX {m}')
+    except Exception:
+        # GUI не запущен или сокет недоступен - шлём команду напрямую
+        try:
+            port, _ = _direct_serial_command(f'MAX {m}', 'OK MAX')
+        except Exception as e:
+            print(f'Ошибка: {e}', file=sys.stderr)
+            return 1
+        print(f'Максимальная мощность вентилятора: {m}% (напрямую, {port})')
+        return 0
+    if data.get('ok'):
+        print(data.get('message',
+                      f'Максимальная мощность вентилятора: {m}%'))
+        return 0
+    print(f"Ошибка: {data.get('error', 'не удалось установить максимум')}",
+          file=sys.stderr)
+    return 1
+
+
+def console_get_max():
+    try:
+        data = _socket_command('STATUS')
+    except Exception:
+        try:
+            _, line = _direct_serial_command('GETMAX', 'GETMAX ')
+            print(line.split()[1])
+            return 0
+        except Exception as e:
+            print(f'Ошибка: {e}', file=sys.stderr)
+            return 1
+    fm = data.get('fan_max')
+    if fm is None:
+        print('Максимальная мощность: N/A (нет связи с Arduino)',
+              file=sys.stderr)
+        return 1
+    print(fm)
+    return 0
+
+
+def _parse_args(argv):
+    import argparse
+    parser = argparse.ArgumentParser(
+        description='Fan Control - управление вентилятором через Arduino')
+    parser.add_argument(
+        '--minimized', action='store_true',
+        help='запустить GUI сразу в трее (для автозапуска)')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        '--set-max', type=int, metavar='N',
+        help='установить максимальную мощность вентилятора (10-100%%)')
+    group.add_argument(
+        '--get-max', action='store_true',
+        help='показать текущую максимальную мощность (%)')
+    return parser.parse_args(argv)
+
+
 def main():
+    args = _parse_args(sys.argv[1:])
+    if args.set_max is not None:
+        sys.exit(console_set_max(args.set_max))
+    if args.get_max:
+        sys.exit(console_get_max())
+
     # Защита от двух экземпляров: два GUI на одном порту крадут ответы
     # друг друга и постоянно перезагружают Arduino
     global _lock_file
@@ -963,7 +1143,7 @@ def main():
 
     root = tk.Tk()
     # --minimized: старт сразу в трее (используется автозапуском при входе)
-    minimized = '--minimized' in sys.argv
+    minimized = args.minimized
     if minimized:
         root.withdraw()          # окно вообще не показываем
     app = FanGUI(root)
